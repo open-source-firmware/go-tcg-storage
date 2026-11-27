@@ -6,8 +6,10 @@ package main
 
 import (
 	"encoding/hex"
+	"flag"
 	"fmt"
 	"log"
+	"math"
 	"os"
 
 	"github.com/davecgh/go-spew/spew"
@@ -202,10 +204,64 @@ func TestSessions(cs *tcg.ControlSession) int {
 	return len(sessions)
 }
 
+// mbrDumpSize is the number of bytes dumped per shadow MBR block
+const mbrDumpSize = 256
+
+// DumpMBRBlocks hex dumps a few blocks of the shadow MBR: the start, one
+// across the first read chunk boundary, and the end. This exercises reads at
+// different offsets and a read that is split into two chunks.
+func DumpMBRBlocks(s *tcg.Session, mbi *table.MBRTableInfo) {
+	chunk := uint32(mbi.SuggestBufferSize(s))
+	buf := make([]byte, mbrDumpSize)
+	for _, off := range []uint32{0, chunk - mbrDumpSize/2, mbi.Size - mbrDumpSize} {
+		if _, err := table.MBR_ReadAt(s, mbi, buf, off); err != nil {
+			log.Printf("table.MBR_ReadAt (offset %d) failed: %v", off, err)
+			continue
+		}
+		fmt.Printf("MBR at offset %d:\n%s", off, hex.Dump(buf))
+	}
+}
+
+// ReadMBRToFile reads length bytes of the shadow MBR at offset off into the
+// file at path. A length of 0 reads up to the end of the MBR.
+func ReadMBRToFile(s *tcg.Session, mbi *table.MBRTableInfo, path string, off, length uint32) error {
+	if length == 0 && off < mbi.Size {
+		length = mbi.Size - off
+	}
+	buf := make([]byte, length)
+	if _, err := table.MBR_ReadAt(s, mbi, buf, off); err != nil {
+		return err
+	}
+	return os.WriteFile(path, buf, 0o644)
+}
+
+// WriteMBRFromFile writes the file at path to the shadow MBR at offset off.
+func WriteMBRFromFile(s *tcg.Session, mbi *table.MBRTableInfo, path string, off uint32) (int, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+	return table.MBR_WriteAt(s, mbi, data, off)
+}
+
 func main() {
+	mbrRead := flag.String("mbr-read", "", "read a range of the shadow MBR into `file`")
+	mbrWrite := flag.String("mbr-write", "", "write `file` to the shadow MBR")
+	mbrOffset := flag.Uint("mbr-offset", 0, "offset in bytes of the shadow MBR range")
+	mbrLength := flag.Uint("mbr-length", 0, "length in bytes of the range to read, 0 reads to the end of the MBR")
+	flag.Usage = func() {
+		_, _ = fmt.Fprintf(flag.CommandLine.Output(), "Usage: %s [flags] <drive>\n", os.Args[0])
+		flag.PrintDefaults()
+	}
+	flag.Parse()
+	if flag.NArg() != 1 || *mbrOffset > math.MaxUint32 || *mbrLength > math.MaxUint32 {
+		flag.Usage()
+		os.Exit(2)
+	}
+
 	spew.Config.Indent = "  "
 
-	core, err := tcg.NewCore(os.Args[1])
+	core, err := tcg.NewCore(flag.Arg(0))
 	if err != nil {
 		log.Fatalf("core.Open: %v", err)
 	}
@@ -394,12 +450,24 @@ func main() {
 	} else {
 		fmt.Println("Locking SP MBRTableInfo:")
 		spew.Dump(mbi)
-		mbuf := make([]byte, mbi.SuggestBufferSize(s))
-		fmt.Printf("Reading %d first bytes of MBR\n", len(mbuf))
-		if n, err := table.MBR_Read(s, mbuf, 0); n != len(mbuf) || err != nil {
-			log.Printf("table.MBR_Read failed: %d, %v", n, err)
-		} else {
-			fmt.Printf("MBR start:\n%s", hex.Dump(mbuf[:128]))
+
+		// Write first, so that a read of the same range shows the result
+		if *mbrWrite != "" {
+			if n, err := WriteMBRFromFile(s, mbi, *mbrWrite, uint32(*mbrOffset)); err != nil {
+				log.Printf("Writing %s to the MBR failed: %v", *mbrWrite, err)
+			} else {
+				fmt.Printf("Wrote %d bytes from %s to the MBR at offset %d\n", n, *mbrWrite, *mbrOffset)
+			}
+		}
+
+		DumpMBRBlocks(s, mbi)
+
+		if *mbrRead != "" {
+			if err := ReadMBRToFile(s, mbi, *mbrRead, uint32(*mbrOffset), uint32(*mbrLength)); err != nil {
+				log.Printf("Reading the MBR into %s failed: %v", *mbrRead, err)
+			} else {
+				fmt.Printf("Read the MBR at offset %d into %s\n", *mbrOffset, *mbrRead)
+			}
 		}
 	}
 
