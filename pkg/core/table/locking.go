@@ -593,7 +593,12 @@ func mbrTableInfo(get func(col uint, name string) (interface{}, error)) (*MBRTab
 	return mi, nil
 }
 
+// MBR_Read reads up to len(p) bytes from the shadow MBR at offset off in a
+// single Get call. len(p) must not exceed MBRTableInfo.SuggestBufferSize.
 func MBR_Read(s *core.Session, p []byte, off uint32) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
 	mc := method.NewMethodCall(uid.InvokingID(uid.Locking_MBRTable), uid.OpalGet, s.MethodFlags)
 	mc.StartList()
 	mc.StartOptionalParameter(CellBlock_StartRow, "startRow")
@@ -647,6 +652,71 @@ func MBR_Write(s *core.Session, p []byte, off uint32) (int, error) {
 	return len(p), nil
 }
 
+// MBR_ReadAt reads len(p) bytes from the shadow MBR at offset off, split into
+// as many MBR_Read calls as needed.
+func MBR_ReadAt(s *core.Session, mi *MBRTableInfo, p []byte, off uint32) (int, error) {
+	chunk := mi.SuggestBufferSize(s)
+	if chunk == 0 {
+		return 0, errors.New("SuggestBufferSize returned 0")
+	}
+	return mbrReadAt(p, uint(off), chunk, uint(mi.Size),
+		func(p []byte, off uint32) (int, error) { return MBR_Read(s, p, off) })
+}
+
+// mbrReadAt reads p at offset off in chunks of at most chunk bytes. A short
+// read is continued where it stopped.
+func mbrReadAt(p []byte, off, chunk, size uint, read func(p []byte, off uint32) (int, error)) (int, error) {
+	if off+uint(len(p)) > size {
+		return 0, fmt.Errorf("read of %d bytes at offset %d is beyond the shadow MBR of %d bytes",
+			len(p), off, size)
+	}
+	n := uint(0)
+	for n < uint(len(p)) {
+		end := min(n+chunk, uint(len(p)))
+		got, err := read(p[n:end], uint32(off+n))
+		if err != nil {
+			return int(n), fmt.Errorf("MBR_Read at offset %d failed: %v", off+n, err)
+		}
+		if got == 0 {
+			return int(n), fmt.Errorf("MBR_Read at offset %d returned no data", off+n)
+		}
+		n += uint(got)
+	}
+	return int(n), nil
+}
+
+// MBR_WriteAt writes p to the shadow MBR at offset off, split into as many
+// MBR_Write calls as needed. off and len(p) must be multiples of
+// MandatoryWriteGranularity.
+func MBR_WriteAt(s *core.Session, mi *MBRTableInfo, p []byte, off uint32) (int, error) {
+	chunk := mi.SuggestWriteBufferSize(s)
+	if chunk == 0 {
+		return 0, errors.New("SuggestWriteBufferSize returned 0")
+	}
+	return mbrWriteAt(p, uint(off), chunk, uint(mi.MandatoryWriteGranularity), uint(mi.Size),
+		func(p []byte, off uint32) (int, error) { return MBR_Write(s, p, off) })
+}
+
+// mbrWriteAt writes p at offset off in chunks of at most chunk bytes, which
+// must be a multiple of granularity.
+func mbrWriteAt(p []byte, off, chunk, granularity, size uint, write func(p []byte, off uint32) (int, error)) (int, error) {
+	if granularity > 1 && (off%granularity != 0 || uint(len(p))%granularity != 0) {
+		return 0, fmt.Errorf("write of %d bytes at offset %d is not aligned to the write granularity of %d bytes",
+			len(p), off, granularity)
+	}
+	if off+uint(len(p)) > size {
+		return 0, fmt.Errorf("write of %d bytes at offset %d is beyond the shadow MBR of %d bytes",
+			len(p), off, size)
+	}
+	for n := uint(0); n < uint(len(p)); n += chunk {
+		end := min(n+chunk, uint(len(p)))
+		if _, err := write(p[n:end], uint32(off+n)); err != nil {
+			return int(n), fmt.Errorf("MBR_Write at offset %d failed: %v", off+n, err)
+		}
+	}
+	return len(p), nil
+}
+
 // LoadPBAImage writes image to the start of the shadow MBR, padding the last
 // write with zeros to MandatoryWriteGranularity.
 func LoadPBAImage(s *core.Session, image []byte) error {
@@ -662,8 +732,8 @@ func LoadPBAImage(s *core.Session, image []byte) error {
 		func(p []byte, off uint32) (int, error) { return MBR_Write(s, p, off) })
 }
 
-// loadPBAImage writes image in chunks of at most chunk bytes, which must be a
-// multiple of granularity.
+// loadPBAImage pads image to a multiple of granularity and writes it in
+// chunks of at most chunk bytes, which must be a multiple of granularity.
 func loadPBAImage(image []byte, chunk, granularity, size uint, write func(p []byte, off uint32) (int, error)) error {
 	padded := uint(len(image))
 	if granularity > 1 {
@@ -673,21 +743,11 @@ func loadPBAImage(image []byte, chunk, granularity, size uint, write func(p []by
 		return fmt.Errorf("image of %d bytes (%d bytes padded) is larger than the shadow MBR of %d bytes",
 			len(image), padded, size)
 	}
-	for off := uint(0); off < uint(len(image)); off += chunk {
-		end := off + chunk
-		if end > uint(len(image)) {
-			end = uint(len(image))
-		}
-		p := image[off:end]
-		if end == uint(len(image)) && padded > end {
-			p = make([]byte, padded-off)
-			copy(p, image[off:end])
-		}
-		if _, err := write(p, uint32(off)); err != nil {
-			return fmt.Errorf("MBR_Write at offset %d failed: %v", off, err)
-		}
+	if padded > uint(len(image)) {
+		image = append(image[:len(image):len(image)], make([]byte, padded-uint(len(image)))...)
 	}
-	return nil
+	_, err := mbrWriteAt(image, 0, chunk, granularity, size, write)
+	return err
 }
 
 func RevertLockingSP(s *core.Session, keep bool) error {

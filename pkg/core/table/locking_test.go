@@ -5,6 +5,7 @@
 package table
 
 import (
+	"bytes"
 	"errors"
 	"strings"
 	"testing"
@@ -358,6 +359,217 @@ func TestLoadPBAImageWriteError(t *testing.T) {
 	}
 	if calls != 2 {
 		t.Errorf("loadPBAImage() made %d writes, want 2 (stop at the first error)", calls)
+	}
+}
+
+func TestMBRReadAt(t *testing.T) {
+	mbr := make([]byte, 4096)
+	for i := range mbr {
+		mbr[i] = byte(i%251 + 1)
+	}
+
+	tests := []struct {
+		name  string
+		off   uint
+		len   uint
+		chunk uint
+		// maxRead limits how much a single read returns, 0 means no limit.
+		maxRead int
+		// Expected reads as (offset, length).
+		want    [][2]uint
+		wantErr string
+	}{
+		{
+			name:  "within one chunk",
+			off:   100,
+			len:   200,
+			chunk: 1000,
+			want:  [][2]uint{{100, 200}},
+		},
+		{
+			name:  "across chunks",
+			off:   500,
+			len:   2500,
+			chunk: 1000,
+			want:  [][2]uint{{500, 1000}, {1500, 1000}, {2500, 500}},
+		},
+		{
+			name:  "up to the end",
+			off:   3096,
+			len:   1000,
+			chunk: 1000,
+			want:  [][2]uint{{3096, 1000}},
+		},
+		{
+			name:    "short reads are continued",
+			off:     0,
+			len:     1000,
+			chunk:   1000,
+			maxRead: 400,
+			want:    [][2]uint{{0, 1000}, {400, 600}, {800, 200}},
+		},
+		{
+			name:    "beyond the end",
+			off:     3097,
+			len:     1000,
+			chunk:   1000,
+			wantErr: "beyond the shadow MBR",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var reads [][2]uint
+			p := make([]byte, tt.len)
+			n, err := mbrReadAt(p, tt.off, tt.chunk, uint(len(mbr)), func(p []byte, off uint32) (int, error) {
+				reads = append(reads, [2]uint{uint(off), uint(len(p))})
+				if tt.maxRead > 0 && len(p) > tt.maxRead {
+					p = p[:tt.maxRead]
+				}
+				return copy(p, mbr[off:]), nil
+			})
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("mbrReadAt() error = %v, want one containing %q", err, tt.wantErr)
+				}
+				if len(reads) != 0 {
+					t.Errorf("mbrReadAt() made %d reads before failing, want 0", len(reads))
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("mbrReadAt() error: %v", err)
+			}
+			if n != len(p) {
+				t.Errorf("mbrReadAt() = %d, want %d", n, len(p))
+			}
+			if len(reads) != len(tt.want) {
+				t.Fatalf("mbrReadAt() made reads %v, want %v", reads, tt.want)
+			}
+			for i, r := range reads {
+				if r != tt.want[i] {
+					t.Errorf("read %d = %v, want %v", i, r, tt.want[i])
+				}
+			}
+			if !bytes.Equal(p, mbr[tt.off:tt.off+tt.len]) {
+				t.Error("mbrReadAt() returned the wrong data")
+			}
+		})
+	}
+}
+
+func TestMBRReadAtErrors(t *testing.T) {
+	n, err := mbrReadAt(make([]byte, 3000), 0, 1000, 1<<20, func(p []byte, off uint32) (int, error) {
+		if off == 1000 {
+			return 0, errors.New("method returned status FAIL")
+		}
+		return len(p), nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "offset 1000") {
+		t.Fatalf("mbrReadAt() error = %v, want one mentioning offset 1000", err)
+	}
+	if n != 1000 {
+		t.Errorf("mbrReadAt() = %d, want 1000", n)
+	}
+
+	n, err = mbrReadAt(make([]byte, 3000), 0, 1000, 1<<20, func(p []byte, off uint32) (int, error) {
+		if off == 2000 {
+			return 0, nil
+		}
+		return len(p), nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "no data") {
+		t.Fatalf("mbrReadAt() error = %v, want one mentioning no data", err)
+	}
+	if n != 2000 {
+		t.Errorf("mbrReadAt() = %d, want 2000", n)
+	}
+}
+
+func TestMBRWriteAt(t *testing.T) {
+	tests := []struct {
+		name        string
+		off         uint
+		len         uint
+		chunk       uint
+		granularity uint
+		// Expected writes as (offset, length).
+		want    [][2]uint
+		wantErr string
+	}{
+		{
+			name:        "across chunks",
+			off:         512,
+			len:         2560,
+			chunk:       1024,
+			granularity: 512,
+			want:        [][2]uint{{512, 1024}, {1536, 1024}, {2560, 512}},
+		},
+		{
+			name:        "no granularity",
+			off:         1,
+			len:         3,
+			chunk:       2,
+			granularity: 1,
+			want:        [][2]uint{{1, 2}, {3, 1}},
+		},
+		{
+			name:        "unaligned offset",
+			off:         100,
+			len:         512,
+			chunk:       1024,
+			granularity: 512,
+			wantErr:     "not aligned",
+		},
+		{
+			name:        "unaligned length",
+			off:         0,
+			len:         100,
+			chunk:       1024,
+			granularity: 512,
+			wantErr:     "not aligned",
+		},
+		{
+			name:        "beyond the end",
+			off:         3584,
+			len:         1024,
+			chunk:       1024,
+			granularity: 512,
+			wantErr:     "beyond the shadow MBR",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var writes [][2]uint
+			n, err := mbrWriteAt(make([]byte, tt.len), tt.off, tt.chunk, tt.granularity, 4096, func(p []byte, off uint32) (int, error) {
+				writes = append(writes, [2]uint{uint(off), uint(len(p))})
+				return len(p), nil
+			})
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("mbrWriteAt() error = %v, want one containing %q", err, tt.wantErr)
+				}
+				if len(writes) != 0 {
+					t.Errorf("mbrWriteAt() made %d writes before failing, want 0", len(writes))
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("mbrWriteAt() error: %v", err)
+			}
+			if n != int(tt.len) {
+				t.Errorf("mbrWriteAt() = %d, want %d", n, tt.len)
+			}
+			if len(writes) != len(tt.want) {
+				t.Fatalf("mbrWriteAt() made writes %v, want %v", writes, tt.want)
+			}
+			for i, w := range writes {
+				if w != tt.want[i] {
+					t.Errorf("write %d = %v, want %v", i, w, tt.want[i])
+				}
+			}
+		})
 	}
 }
 
