@@ -120,28 +120,21 @@ func (r readMBRCmd) Run(ctx *context) error {
 	if err != nil {
 		return fmt.Errorf("table.MBR_TableInfo failed: %v", err)
 	}
-	mbuf := make([]byte, mbi.SuggestBufferSize(ctx.session.Session))
 	sz := mbi.Size
 	if r.ReadMbrSize > 0 && uint32(r.ReadMbrSize) < sz {
 		sz = uint32(r.ReadMbrSize)
 	}
-	pos := uint32(0)
-	chk := uint32(len(mbuf))
-	for i := sz; i != 0; i -= chk {
-		if n, err := table.MBR_Read(ctx.session.Session, mbuf, pos); n != len(mbuf) || err != nil {
-			return fmt.Errorf("table.MBR_Read failed: %v (read: %d)", err, n)
+	// Read 1 MiB at a time, MBR_ReadAt splits it into chunks the drive accepts
+	mbuf := make([]byte, min(sz, 1<<20))
+	for pos := uint32(0); pos < sz; {
+		p := mbuf[:min(sz-pos, uint32(len(mbuf)))]
+		if _, err := table.MBR_ReadAt(ctx.session.Session, mbi, p, pos); err != nil {
+			return fmt.Errorf("table.MBR_ReadAt failed: %v", err)
 		}
-		pos += chk
-		if i < chk {
-			if _, err := os.Stdout.Write(mbuf[:i]); err != nil {
-				return err
-			}
-			break
-		} else {
-			if _, err := os.Stdout.Write(mbuf); err != nil {
-				return err
-			}
+		if _, err := os.Stdout.Write(p); err != nil {
+			return err
 		}
+		pos += uint32(len(p))
 	}
 	return nil
 }
